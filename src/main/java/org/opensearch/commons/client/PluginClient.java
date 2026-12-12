@@ -32,6 +32,8 @@ import org.opensearch.transport.client.FilterClient;
  * security and field masking apply. With system index protection off, the plugin subject is let through
  * like a stashed context, so a search source that a user supplies must pass {@link SearchSourceCheck}
  * before it runs on this client.
+ * The check covers the source only: the plugin sets the indices, and must not pass a request-level
+ * search pipeline ({@code ?search_pipeline=}), routing or preference from the user.
  * <p>
  * The subject may run any index action on the plugin's own registered system indices. Every other
  * permission must be declared in a {@code plugin-additional-permissions.yml} resource that the
