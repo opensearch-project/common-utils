@@ -7,6 +7,7 @@ package org.opensearch.commons.client;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
@@ -68,7 +69,9 @@ import org.opensearch.search.sort.SortBuilder;
  * The check accepts only reviewed parts: top-level keys, and query and aggregation types matched by exact class, so a
  * subclass that a plugin registers is refused. It walks {@code bool}, {@code constant_score}, {@code dis_max},
  * {@code boosting}, the filters of {@code filter} and {@code filters} aggregations, and sub-aggregations. The query
- * types {@code wrapper}, {@code template} and {@code percolate} are refused in every check.
+ * types {@code wrapper}, {@code template} and {@code percolate} are refused in every check. In an accepted type, it
+ * refuses a terms lookup, a {@code more_like_this} query with documents, a {@code geo_shape} query with an indexed
+ * shape, and a script in an aggregation. It also refuses pipeline aggregations, and script and nested sorts.
  * <p>
  * The check covers the source only. The plugin sets the indices of the request, and must not pass a request-level
  * search pipeline ({@code ?search_pipeline=}), routing or preference from the user.
@@ -98,7 +101,9 @@ public final class SearchSourceCheck {
             SimpleQueryStringBuilder.class
         );
 
-    /** Aggregations that the check accepts when the {@code aggregations} key is accepted. */
+    /**
+     * Aggregations that the default allowlist holds, and the upper limit of the aggregations that {@link #of} accepts.
+     */
     public static final Set<Class<? extends AggregationBuilder>> DEFAULT_AGGREGATIONS = Set
         .of(
             TermsAggregationBuilder.class,
@@ -147,15 +152,15 @@ public final class SearchSourceCheck {
         .of(BoolQueryBuilder.class, ConstantScoreQueryBuilder.class, DisMaxQueryBuilder.class, BoostingQueryBuilder.class);
 
     /**
-     * Leaf queries that hold no inner query and whose forms that read other documents the check refuses. A type is
-     * added here after review.
+     * Query types that {@link #of} accepts: leaf types with no inner query, whose forms that read other documents the
+     * check refuses, and the compound types that the check walks.
      */
     private static final Set<Class<? extends QueryBuilder>> REVIEWED_LEAF_QUERIES = Stream
         .of(DEFAULT_LEAF_QUERIES, WALKED_QUERIES, Set.of(MoreLikeThisQueryBuilder.class, GeoShapeQueryBuilder.class))
         .flatMap(Set::stream)
         .collect(Collectors.toUnmodifiableSet());
 
-    /** Aggregations whose queries, scripts and sub-aggregations the check reads. A type is added here after review. */
+    /** Aggregation types that {@link #of} accepts, whose queries, scripts and sub-aggregations the check reads. */
     private static final Set<Class<? extends AggregationBuilder>> REVIEWED_AGGREGATIONS = DEFAULT_AGGREGATIONS;
 
     private static final SearchSourceCheck DEFAULT = new SearchSourceCheck(DEFAULT_SOURCE_KEYS, DEFAULT_LEAF_QUERIES, Set.of());
@@ -170,9 +175,9 @@ public final class SearchSourceCheck {
         Set<Class<? extends QueryBuilder>> leafQueries,
         Set<Class<? extends AggregationBuilder>> aggregations
     ) {
-        this.sourceKeys = Set.copyOf(sourceKeys);
-        this.leafQueries = Set.copyOf(leafQueries);
-        this.aggregations = Set.copyOf(aggregations);
+        this.sourceKeys = copy(sourceKeys, "sourceKeys");
+        this.leafQueries = copy(leafQueries, "leafQueries");
+        this.aggregations = copy(aggregations, "aggregations");
         for (String key : this.sourceKeys) {
             if ("aggs".equals(key)) {
                 throw new IllegalArgumentException("The source writes [aggs] as [aggregations]; accept [aggregations] instead.");
@@ -184,14 +189,17 @@ public final class SearchSourceCheck {
         for (Class<? extends QueryBuilder> type : this.leafQueries) {
             if (REVIEWED_LEAF_QUERIES.contains(type) == false) {
                 throw new IllegalArgumentException(
-                    "The query type [" + type.getName() + "] is not reviewed for this check; a type is added here after review."
+                    "The query type ["
+                        + type.getName()
+                        + "] cannot be accepted. Accepted: the default leaf queries, "
+                        + "more_like_this, geo_shape, bool, constant_score, dis_max and boosting."
                 );
             }
         }
         for (Class<? extends AggregationBuilder> type : this.aggregations) {
             if (REVIEWED_AGGREGATIONS.contains(type) == false) {
                 throw new IllegalArgumentException(
-                    "The aggregation type [" + type.getName() + "] is not reviewed for this check; a type is added here after review."
+                    "The aggregation type [" + type.getName() + "] cannot be accepted. Accepted: the default aggregations."
                 );
             }
         }
@@ -211,8 +219,10 @@ public final class SearchSourceCheck {
      * Returns a check with the given allowlists.
      *
      * @param sourceKeys the accepted top-level keys, from {@link #WALKED_KEYS} and {@link #INERT_KEYS}
-     * @param leafQueries the accepted queries without children, from the reviewed types
-     * @param aggregations the accepted aggregations, used only when {@code aggregations} is an accepted key
+     * @param leafQueries the accepted query types, from {@link #DEFAULT_LEAF_QUERIES}, {@code more_like_this},
+     *     {@code geo_shape} and the walked compound types
+     * @param aggregations the accepted aggregations, from {@link #DEFAULT_AGGREGATIONS}, used only when
+     *     {@code aggregations} is an accepted key
      * @return the check
      * @throws IllegalArgumentException if a key or type is not one the check reads
      * @throws NullPointerException if an argument or an element is null
@@ -274,8 +284,9 @@ public final class SearchSourceCheck {
     }
 
     /**
-     * Names the first refused top-level key in source order. The keys are read back from the serialized source, which
-     * writes every part that is set, so a key added to the source later is refused until it is reviewed.
+     * Names the first refused top-level key in source order. The keys are read back from the serialized source, so a
+     * key added to the source later is refused until it is reviewed. The source does not write a timeout of -1, so the
+     * timeout is also read directly.
      */
     private Optional<String> refusedKey(SearchSourceBuilder source) {
         try (
@@ -296,10 +307,21 @@ public final class SearchSourceCheck {
                 parser.nextToken();
                 parser.skipChildren();
             }
-            return Optional.empty();
         } catch (IOException | RuntimeException e) {
             return Optional.of("a source that cannot be read back");
         }
+        if (source.timeout() != null && sourceKeys.contains("timeout") == false) {
+            return Optional.of("source field [timeout]");
+        }
+        return Optional.empty();
+    }
+
+    private static <T> Set<T> copy(Set<T> values, String name) {
+        Objects.requireNonNull(values, name);
+        for (T value : values) {
+            Objects.requireNonNull(value, () -> "An element of " + name + " is null.");
+        }
+        return Set.copyOf(values);
     }
 
     private static Optional<String> refusedSort(SearchSourceBuilder source) {

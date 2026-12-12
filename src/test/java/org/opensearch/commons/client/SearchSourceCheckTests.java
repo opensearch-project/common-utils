@@ -139,7 +139,10 @@ public class SearchSourceCheckTests {
     }
 
     private static String notReviewed(String kind, Class<?> type) {
-        return "The " + kind + " type [" + type.getName() + "] is not reviewed for this check; a type is added here after review.";
+        String accepted = kind.equals("query")
+            ? "the default leaf queries, more_like_this, geo_shape, bool, constant_score, dis_max and boosting."
+            : "the default aggregations.";
+        return "The " + kind + " type [" + type.getName() + "] cannot be accepted. Accepted: " + accepted;
     }
 
     private static TermsQueryBuilder lookup() {
@@ -279,6 +282,7 @@ public class SearchSourceCheckTests {
         refused.put("stats", new SearchSourceBuilder().stats(List.of("group")));
         refused.put("include_named_queries_score", new SearchSourceBuilder().includeNamedQueriesScores(true));
         refused.put("verbose_pipeline", new SearchSourceBuilder().verbosePipeline(true));
+        assertEquals(26, refused.size());
         refused.forEach((field, source) -> assertEquals("source field [" + field + "]", refused(source), field));
     }
 
@@ -316,6 +320,7 @@ public class SearchSourceCheckTests {
                     .sort(SortBuilders.fieldSort("f"))
                     .sort(SortBuilders.scriptSort(new Script("1"), ScriptSortBuilder.ScriptSortType.NUMBER))
             );
+        assertEquals(7, refused.size());
         refused.forEach((name, source) -> assertTrue(refused(source).startsWith("sort ["), name + ": " + refused(source)));
         assertEquals("sort [_script]", refused(refused.get("after an accepted sort")));
         assertEquals("sort [field_sort]", refused(refused.get("deprecated nested filter")));
@@ -343,6 +348,7 @@ public class SearchSourceCheckTests {
         byDefault.put("{\"sort\":[{\"_script\":{\"type\":\"number\",\"script\":\"1\"}}]}", "sort [_script]");
         byDefault.put("{\"sort\":[{\"f\":{\"nested_path\":\"p\",\"nested_filter\":" + lookupJson + "}}]}", "sort [field_sort]");
         byDefault.put("{\"sort\":[{\"f\":{\"nested_path\":\"p\"}}]}", "sort [field_sort]");
+        assertEquals(6, byDefault.size());
         for (Map.Entry<String, String> entry : byDefault.entrySet()) {
             assertEquals(entry.getValue(), refused(parse(entry.getKey())), entry.getKey());
         }
@@ -354,6 +360,7 @@ public class SearchSourceCheckTests {
                 "pipeline aggregation [max_bucket]"
             );
         withAggregations.put("{\"aggs\":{\"t\":{\"terms\":{\"script\":\"'x'\"}}}}", "script in aggregation [terms]");
+        assertEquals(3, withAggregations.size());
         for (Map.Entry<String, String> entry : withAggregations.entrySet()) {
             assertEquals(entry.getValue(), refusedWithAggregations(parse(entry.getKey())), entry.getKey());
         }
@@ -397,6 +404,7 @@ public class SearchSourceCheckTests {
                             .subAggregation(AggregationBuilders.filter("f", QueryBuilders.boolQuery().must(lookup())))
                     )
             );
+        assertEquals(4, refused.size());
         refused.forEach((part, source) -> assertEquals(LOOKUP, refusedWithAggregations(source), part));
     }
 
@@ -434,6 +442,7 @@ public class SearchSourceCheckTests {
                 "aggregation [top_hits]"
             );
         refused.put(new SearchSourceBuilder().aggregation(subclass.field("f")), "aggregation [terms]");
+        assertEquals(6, refused.size());
         refused.forEach((source, message) -> assertEquals(message, refusedWithAggregations(source), source.toString()));
     }
 
@@ -457,6 +466,7 @@ public class SearchSourceCheckTests {
                     parent.get().subAggregation(PipelineAggregatorBuilders.maxBucket("m", "x>_count")),
                     "pipeline aggregation [max_bucket]"
                 );
+            assertEquals(3, refused.size());
             refused
                 .forEach(
                     (aggregation, message) -> assertEquals(
@@ -643,12 +653,36 @@ public class SearchSourceCheckTests {
 
     @Test
     public void testOfRejectsNullsAndCopiesItsArguments() {
-        assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(null, Set.of(), Set.of()));
-        assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(Set.of(), null, Set.of()));
-        assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(Set.of(), Set.of(), null));
+        assertEquals(
+            "sourceKeys",
+            assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(null, Set.of(), Set.of())).getMessage()
+        );
+        assertEquals(
+            "leafQueries",
+            assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(Set.of(), null, Set.of())).getMessage()
+        );
+        assertEquals(
+            "aggregations",
+            assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(Set.of(), Set.of(), null)).getMessage()
+        );
         Set<String> withNull = new HashSet<>();
         withNull.add(null);
-        assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(withNull, Set.of(), Set.of()));
+        Set<Class<? extends QueryBuilder>> leafWithNull = new HashSet<>();
+        leafWithNull.add(null);
+        Set<Class<? extends AggregationBuilder>> aggregationWithNull = new HashSet<>();
+        aggregationWithNull.add(null);
+        assertEquals(
+            "An element of sourceKeys is null.",
+            assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(withNull, Set.of(), Set.of())).getMessage()
+        );
+        assertEquals(
+            "An element of leafQueries is null.",
+            assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(Set.of(), leafWithNull, Set.of())).getMessage()
+        );
+        assertEquals(
+            "An element of aggregations is null.",
+            assertThrows(NullPointerException.class, () -> SearchSourceCheck.of(Set.of(), Set.of(), aggregationWithNull)).getMessage()
+        );
         Set<String> keys = new HashSet<>(Set.of("query"));
         Set<Class<? extends QueryBuilder>> leaves = new HashSet<>(Set.of(MatchAllQueryBuilder.class));
         SearchSourceCheck check = SearchSourceCheck.of(keys, leaves, Set.of());
@@ -657,6 +691,29 @@ public class SearchSourceCheckTests {
         assertEquals(Optional.of("source field [size]"), check.refusedPart(new SearchSourceBuilder().size(1)));
         assertEquals(Optional.of("query [term]"), check.refusedPart(query(QueryBuilders.termQuery("f", "v"))));
         assertEquals("query", check.acceptedKeysText());
+    }
+
+    @Test
+    public void testEveryTopLevelKeyIsRead() {
+        assertEquals(
+            "source field [highlight]",
+            refused(query(QueryBuilders.matchAllQuery()).highlighter(new HighlightBuilder().field("f")))
+        );
+        SearchSourceBuilder fourth = new SearchSourceBuilder()
+            .from(0)
+            .size(10)
+            .query(QueryBuilders.matchAllQuery())
+            .highlighter(new HighlightBuilder().field("f"));
+        assertEquals("source field [highlight]", refused(fourth));
+    }
+
+    @Test
+    public void testATimeoutThatTheSourceDoesNotWriteIsRefused() {
+        SearchSourceCheck noTimeout = SearchSourceCheck.of(Set.of("query"), SearchSourceCheck.DEFAULT_LEAF_QUERIES, Set.of());
+        SearchSourceBuilder source = query(QueryBuilders.matchAllQuery()).timeout(TimeValue.MINUS_ONE);
+        assertEquals(Optional.of("source field [timeout]"), noTimeout.refusedPart(source));
+        assertEquals("accepted", refused(source));
+        assertEquals(Optional.empty(), noTimeout.refusedPart(query(QueryBuilders.matchAllQuery())));
     }
 
     @Test
