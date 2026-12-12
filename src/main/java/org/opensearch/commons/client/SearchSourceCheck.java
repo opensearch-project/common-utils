@@ -6,24 +6,18 @@
 package org.opensearch.commons.client;
 
 import java.io.IOException;
-import java.lang.reflect.Method;
-import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.Type;
-import java.lang.reflect.WildcardType;
 import java.util.Collection;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentHelper;
-import org.opensearch.core.common.bytes.BytesReference;
-import org.opensearch.core.xcontent.MediaTypeRegistry;
-import org.opensearch.core.xcontent.ToXContent;
-import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.core.xcontent.DeprecationHandler;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.BoostingQueryBuilder;
 import org.opensearch.index.query.ConstantScoreQueryBuilder;
@@ -43,14 +37,11 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryStringQueryBuilder;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.SimpleQueryStringBuilder;
-import org.opensearch.index.query.TemplateQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
-import org.opensearch.index.query.WrapperQueryBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.PipelineAggregationBuilder;
-import org.opensearch.search.aggregations.bucket.adjacency.AdjacencyMatrixAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
@@ -61,10 +52,8 @@ import org.opensearch.search.aggregations.metrics.AvgAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.MinAggregationBuilder;
-import org.opensearch.search.aggregations.metrics.ScriptedMetricAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.StatsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
-import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCountAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -76,14 +65,10 @@ import org.opensearch.search.sort.SortBuilder;
  * Checks a search source that a user supplies before it runs on a {@link PluginClient}, and names the first part it
  * refuses so the caller can answer with a 400.
  * <p>
- * A search on the plugin client runs with the plugin's permissions, so the check accepts only reviewed parts: the
- * top-level keys and the query and aggregation types in its allowlists, matched by exact class so a subclass that a
- * plugin registers is refused. The compound queries {@code bool}, {@code constant_score}, {@code dis_max} and
- * {@code boosting} are walked, and so are the filters of {@code filter} and {@code filters} aggregations and all
- * sub-aggregations. A terms lookup is refused. When a check accepts {@code more_like_this} or {@code geo_shape}, a
- * {@code more_like_this} query with documents and a {@code geo_shape} query with an indexed shape are still refused.
- * Scripts in aggregations, pipeline aggregations, and script and nested sorts are refused. The query types
- * {@code wrapper}, {@code template} and {@code percolate} are refused in every check.
+ * The check accepts only reviewed parts: top-level keys, and query and aggregation types matched by exact class, so a
+ * subclass that a plugin registers is refused. It walks {@code bool}, {@code constant_score}, {@code dis_max},
+ * {@code boosting}, the filters of {@code filter} and {@code filters} aggregations, and sub-aggregations. The query
+ * types {@code wrapper}, {@code template} and {@code percolate} are refused in every check.
  * <p>
  * The check covers the source only. The plugin sets the indices of the request, and must not pass a request-level
  * search pipeline ({@code ?search_pipeline=}), routing or preference from the user.
@@ -157,36 +142,38 @@ public final class SearchSourceCheck {
             "stats"
         );
 
-    /** Query types that run another query given as text or that read other documents, refused in every check. */
-    private static final Set<String> ALWAYS_REFUSED_QUERIES = Set.of("wrapper", "template", "percolate");
-
-    /** Compound queries that the check walks, so they may also be listed as accepted. */
+    /** Compound queries that the check walks. */
     private static final Set<Class<? extends QueryBuilder>> WALKED_QUERIES = Set
         .of(BoolQueryBuilder.class, ConstantScoreQueryBuilder.class, DisMaxQueryBuilder.class, BoostingQueryBuilder.class);
 
-    /** Aggregations whose queries the check walks. */
-    private static final Set<Class<? extends AggregationBuilder>> WALKED_AGGREGATIONS = Set
-        .of(FilterAggregationBuilder.class, FiltersAggregationBuilder.class);
+    /**
+     * Leaf queries that hold no inner query and whose forms that read other documents the check refuses. A type is
+     * added here after review.
+     */
+    private static final Set<Class<? extends QueryBuilder>> REVIEWED_LEAF_QUERIES = Stream
+        .of(DEFAULT_LEAF_QUERIES, WALKED_QUERIES, Set.of(MoreLikeThisQueryBuilder.class, GeoShapeQueryBuilder.class))
+        .flatMap(Set::stream)
+        .collect(Collectors.toUnmodifiableSet());
 
-    /** Aggregations that hold queries, sorts or scripts that the check does not walk. */
-    private static final Set<Class<? extends AggregationBuilder>> UNWALKED_AGGREGATIONS = Set
-        .of(TopHitsAggregationBuilder.class, AdjacencyMatrixAggregationBuilder.class, ScriptedMetricAggregationBuilder.class);
+    /** Aggregations whose queries, scripts and sub-aggregations the check reads. A type is added here after review. */
+    private static final Set<Class<? extends AggregationBuilder>> REVIEWED_AGGREGATIONS = DEFAULT_AGGREGATIONS;
 
     private static final SearchSourceCheck DEFAULT = new SearchSourceCheck(DEFAULT_SOURCE_KEYS, DEFAULT_LEAF_QUERIES, Set.of());
 
     private final Set<String> sourceKeys;
     private final Set<Class<? extends QueryBuilder>> leafQueries;
     private final Set<Class<? extends AggregationBuilder>> aggregations;
+    private final String acceptedKeysText;
 
     private SearchSourceCheck(
         Set<String> sourceKeys,
         Set<Class<? extends QueryBuilder>> leafQueries,
         Set<Class<? extends AggregationBuilder>> aggregations
     ) {
-        Objects.requireNonNull(sourceKeys, "sourceKeys");
-        Objects.requireNonNull(leafQueries, "leafQueries");
-        Objects.requireNonNull(aggregations, "aggregations");
-        for (String key : sourceKeys) {
+        this.sourceKeys = Set.copyOf(sourceKeys);
+        this.leafQueries = Set.copyOf(leafQueries);
+        this.aggregations = Set.copyOf(aggregations);
+        for (String key : this.sourceKeys) {
             if ("aggs".equals(key)) {
                 throw new IllegalArgumentException("The source writes [aggs] as [aggregations]; accept [aggregations] instead.");
             }
@@ -194,25 +181,21 @@ public final class SearchSourceCheck {
                 throw new IllegalArgumentException("The source key [" + key + "] cannot be accepted, because the check does not read it.");
             }
         }
-        for (Class<? extends QueryBuilder> type : leafQueries) {
-            if (WALKED_QUERIES.contains(type) == false && holdsQueries(type)) {
-                throw new IllegalArgumentException("The query type [" + type.getName() + "] holds inner queries, so it cannot be a leaf.");
-            }
-            if (type == WrapperQueryBuilder.class || type == TemplateQueryBuilder.class) {
-                throw new IllegalArgumentException("The query type [" + type.getName() + "] is refused in every check.");
-            }
-        }
-        for (Class<? extends AggregationBuilder> type : aggregations) {
-            if (UNWALKED_AGGREGATIONS.contains(type) || (WALKED_AGGREGATIONS.contains(type) == false && holdsQueries(type))) {
+        for (Class<? extends QueryBuilder> type : this.leafQueries) {
+            if (REVIEWED_LEAF_QUERIES.contains(type) == false) {
                 throw new IllegalArgumentException(
-                    "The aggregation type [" + type.getName() + "] holds parts that the check does not read."
+                    "The query type [" + type.getName() + "] is not reviewed for this check; a type is added here after review."
                 );
             }
         }
-        // Set.copyOf rejects null elements, and later changes to the caller's sets do not change the check.
-        this.sourceKeys = Set.copyOf(sourceKeys);
-        this.leafQueries = Set.copyOf(leafQueries);
-        this.aggregations = Set.copyOf(aggregations);
+        for (Class<? extends AggregationBuilder> type : this.aggregations) {
+            if (REVIEWED_AGGREGATIONS.contains(type) == false) {
+                throw new IllegalArgumentException(
+                    "The aggregation type [" + type.getName() + "] is not reviewed for this check; a type is added here after review."
+                );
+            }
+        }
+        this.acceptedKeysText = String.join(", ", new TreeSet<>(this.sourceKeys));
     }
 
     /**
@@ -228,11 +211,10 @@ public final class SearchSourceCheck {
      * Returns a check with the given allowlists.
      *
      * @param sourceKeys the accepted top-level keys, from {@link #WALKED_KEYS} and {@link #INERT_KEYS}
-     * @param leafQueries the accepted queries without children; each must hold no inner query and read no other
-     *     document; the walked compound queries are always accepted
+     * @param leafQueries the accepted queries without children, from the reviewed types
      * @param aggregations the accepted aggregations, used only when {@code aggregations} is an accepted key
      * @return the check
-     * @throws IllegalArgumentException if a key, query type or aggregation type holds parts the check does not read
+     * @throws IllegalArgumentException if a key or type is not one the check reads
      * @throws NullPointerException if an argument or an element is null
      */
     public static SearchSourceCheck of(
@@ -249,7 +231,7 @@ public final class SearchSourceCheck {
      * @return the accepted keys
      */
     public String acceptedKeysText() {
-        return String.join(", ", new TreeSet<>(sourceKeys));
+        return acceptedKeysText;
     }
 
     /**
@@ -262,28 +244,18 @@ public final class SearchSourceCheck {
         if (source == null) {
             return Optional.empty();
         }
-        Optional<String> refused = refusedKey(source);
-        if (refused.isEmpty() && source.sorts() != null) {
-            refused = source
-                .sorts()
-                .stream()
-                .filter(sort -> isAcceptedSort(sort) == false)
-                .findFirst()
-                .map(sort -> "sort [" + sort.getWriteableName() + "]");
-        }
-        if (refused.isEmpty() && source.query() != null) {
-            refused = refusedQuery(source.query());
-        }
-        if (refused.isEmpty() && source.postFilter() != null) {
-            refused = refusedQuery(source.postFilter());
-        }
-        if (refused.isEmpty() && source.aggregations() != null) {
-            refused = refusedAggregations(
-                source.aggregations().getAggregatorFactories(),
-                source.aggregations().getPipelineAggregatorFactories()
+        return refusedKey(source)
+            .or(() -> refusedSort(source))
+            .or(() -> source.query() == null ? Optional.empty() : refusedQuery(source.query()))
+            .or(() -> source.postFilter() == null ? Optional.empty() : refusedQuery(source.postFilter()))
+            .or(
+                () -> source.aggregations() == null
+                    ? Optional.empty()
+                    : refusedAggregations(
+                        source.aggregations().getAggregatorFactories(),
+                        source.aggregations().getPipelineAggregatorFactories()
+                    )
             );
-        }
-        return refused;
     }
 
     /**
@@ -296,28 +268,50 @@ public final class SearchSourceCheck {
         Optional<String> refused = refusedPart(source);
         if (refused.isPresent()) {
             throw new IllegalArgumentException(
-                "The search source part [" + refused.get() + "] is not accepted. Accepted source fields: " + acceptedKeysText()
+                "The search source part [" + refused.get() + "] is not accepted. Accepted source fields: " + acceptedKeysText
             );
         }
     }
 
     /**
-     * Names the first top-level key outside the allowlist. The source is read back from its own XContent, which writes
-     * every part that is set, so a key added to the source later is refused until it is reviewed.
+     * Names the first refused top-level key in source order. The keys are read back from the serialized source, which
+     * writes every part that is set, so a key added to the source later is refused until it is reviewed.
      */
     private Optional<String> refusedKey(SearchSourceBuilder source) {
-        Map<String, Object> keys;
-        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
-            source.toXContent(builder, ToXContent.EMPTY_PARAMS);
-            keys = XContentHelper.convertToMap(BytesReference.bytes(builder), false, MediaTypeRegistry.JSON).v2();
+        try (
+            XContentParser parser = XContentHelper
+                .createParser(
+                    NamedXContentRegistry.EMPTY,
+                    DeprecationHandler.IGNORE_DEPRECATIONS,
+                    XContentHelper.toXContent(source, XContentType.JSON, false),
+                    XContentType.JSON
+                )
+        ) {
+            parser.nextToken();
+            while (parser.nextToken() == XContentParser.Token.FIELD_NAME) {
+                String key = parser.currentName();
+                if (sourceKeys.contains(key) == false) {
+                    return Optional.of("source field [" + key + "]");
+                }
+                parser.nextToken();
+                parser.skipChildren();
+            }
+            return Optional.empty();
         } catch (IOException | RuntimeException e) {
             return Optional.of("a source that cannot be read back");
         }
-        return new TreeSet<>(keys.keySet())
+    }
+
+    private static Optional<String> refusedSort(SearchSourceBuilder source) {
+        if (source.sorts() == null) {
+            return Optional.empty();
+        }
+        return source
+            .sorts()
             .stream()
-            .filter(key -> sourceKeys.contains(key) == false)
+            .filter(sort -> isAcceptedSort(sort) == false)
             .findFirst()
-            .map(key -> "source field [" + key + "]");
+            .map(sort -> "sort [" + sort.getWriteableName() + "]");
     }
 
     private static boolean isAcceptedSort(SortBuilder<?> sort) {
@@ -335,23 +329,20 @@ public final class SearchSourceCheck {
     }
 
     private Optional<String> refusedQuery(QueryBuilder query) {
-        if (ALWAYS_REFUSED_QUERIES.contains(query.getName())) {
-            return Optional.of("query [" + query.getName() + "]");
-        }
         Class<?> type = query.getClass();
         if (type == BoolQueryBuilder.class) {
             BoolQueryBuilder bool = (BoolQueryBuilder) query;
-            return firstRefused(List.of(bool.must(), bool.should(), bool.mustNot(), bool.filter()));
+            return firstRefused(Stream.of(bool.must(), bool.should(), bool.mustNot(), bool.filter()).flatMap(Collection::stream));
         }
         if (type == ConstantScoreQueryBuilder.class) {
             return refusedQuery(((ConstantScoreQueryBuilder) query).innerQuery());
         }
         if (type == DisMaxQueryBuilder.class) {
-            return firstRefused(List.of(((DisMaxQueryBuilder) query).innerQueries()));
+            return firstRefused(((DisMaxQueryBuilder) query).innerQueries().stream());
         }
         if (type == BoostingQueryBuilder.class) {
             BoostingQueryBuilder boosting = (BoostingQueryBuilder) query;
-            return firstRefused(List.of(List.of(boosting.positiveQuery(), boosting.negativeQuery())));
+            return firstRefused(Stream.of(boosting.positiveQuery(), boosting.negativeQuery()));
         }
         if (leafQueries.contains(type) == false) {
             return Optional.of("query [" + query.getName() + "]");
@@ -359,10 +350,8 @@ public final class SearchSourceCheck {
         if (type == TermsQueryBuilder.class && ((TermsQueryBuilder) query).termsLookup() != null) {
             return Optional.of("terms query with a lookup");
         }
-        if (type == MoreLikeThisQueryBuilder.class && ((MoreLikeThisQueryBuilder) query).likeItems().length > 0) {
-            return Optional.of("more_like_this query with documents");
-        }
-        if (type == MoreLikeThisQueryBuilder.class && ((MoreLikeThisQueryBuilder) query).unlikeItems().length > 0) {
+        if (type == MoreLikeThisQueryBuilder.class
+            && (((MoreLikeThisQueryBuilder) query).likeItems().length > 0 || ((MoreLikeThisQueryBuilder) query).unlikeItems().length > 0)) {
             return Optional.of("more_like_this query with documents");
         }
         if (type == GeoShapeQueryBuilder.class && ((GeoShapeQueryBuilder) query).indexedShapeId() != null) {
@@ -371,16 +360,9 @@ public final class SearchSourceCheck {
         return Optional.empty();
     }
 
-    private Optional<String> firstRefused(Collection<? extends Collection<QueryBuilder>> clauseLists) {
-        for (Collection<QueryBuilder> clauses : clauseLists) {
-            for (QueryBuilder clause : clauses) {
-                Optional<String> refused = refusedQuery(clause);
-                if (refused.isPresent()) {
-                    return refused;
-                }
-            }
-        }
-        return Optional.empty();
+    /** Checks the queries in order and stops at the first refusal. */
+    private Optional<String> firstRefused(Stream<QueryBuilder> queries) {
+        return queries.map(this::refusedQuery).flatMap(Optional::stream).findFirst();
     }
 
     private Optional<String> refusedAggregations(
@@ -390,13 +372,7 @@ public final class SearchSourceCheck {
         if (pipelines.isEmpty() == false) {
             return Optional.of("pipeline aggregation [" + pipelines.iterator().next().getType() + "]");
         }
-        for (AggregationBuilder aggregation : aggregationBuilders) {
-            Optional<String> refused = refusedAggregation(aggregation);
-            if (refused.isPresent()) {
-                return refused;
-            }
-        }
-        return Optional.empty();
+        return aggregationBuilders.stream().map(this::refusedAggregation).flatMap(Optional::stream).findFirst();
     }
 
     private Optional<String> refusedAggregation(AggregationBuilder aggregation) {
@@ -406,56 +382,12 @@ public final class SearchSourceCheck {
         if (aggregation instanceof ValuesSourceAggregationBuilder<?> valuesSource && valuesSource.script() != null) {
             return Optional.of("script in aggregation [" + aggregation.getType() + "]");
         }
+        Optional<String> refused = Optional.empty();
         if (aggregation instanceof FilterAggregationBuilder filter) {
-            Optional<String> refused = refusedQuery(filter.getFilter());
-            if (refused.isPresent()) {
-                return refused;
-            }
+            refused = refusedQuery(filter.getFilter());
+        } else if (aggregation instanceof FiltersAggregationBuilder filters) {
+            refused = firstRefused(filters.filters().stream().map(FiltersAggregator.KeyedFilter::filter));
         }
-        if (aggregation instanceof FiltersAggregationBuilder filters) {
-            for (FiltersAggregator.KeyedFilter keyed : filters.filters()) {
-                Optional<String> refused = refusedQuery(keyed.filter());
-                if (refused.isPresent()) {
-                    return refused;
-                }
-            }
-        }
-        return refusedAggregations(aggregation.getSubAggregations(), aggregation.getPipelineAggregations());
-    }
-
-    /** Whether a type exposes a query, or a collection or array of queries, through a public getter. */
-    private static boolean holdsQueries(Class<?> type) {
-        for (Method method : type.getMethods()) {
-            if (method.getParameterCount() != 0 || method.getDeclaringClass() == Object.class) {
-                continue;
-            }
-            Class<?> returned = method.getReturnType();
-            if (QueryBuilder.class.isAssignableFrom(returned)
-                || (returned.isArray() && QueryBuilder.class.isAssignableFrom(returned.getComponentType()))
-                || holdsQueryTypeArgument(method.getGenericReturnType())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean holdsQueryTypeArgument(Type type) {
-        if (type instanceof ParameterizedType parameterized) {
-            for (Type argument : parameterized.getActualTypeArguments()) {
-                if (holdsQueryTypeArgument(argument)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (type instanceof WildcardType wildcard) {
-            for (Type bound : wildcard.getUpperBounds()) {
-                if (holdsQueryTypeArgument(bound)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        return type instanceof Class<?> raw && QueryBuilder.class.isAssignableFrom(raw);
+        return refused.or(() -> refusedAggregations(aggregation.getSubAggregations(), aggregation.getPipelineAggregations()));
     }
 }

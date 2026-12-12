@@ -20,10 +20,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Supplier;
 
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.join.ScoreMode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.json.JsonXContent;
@@ -115,23 +117,29 @@ public class SearchSourceCheckTests {
 
     private static final String LOOKUP = "terms query with a lookup";
 
-    private static Optional<String> refusedPart(SearchSourceBuilder source) {
-        return SearchSourceCheck.defaults().refusedPart(source);
-    }
+    private static final SearchSourceCheck DEFAULT = SearchSourceCheck.defaults();
 
-    private static SearchSourceCheck withAggregations() {
-        Set<String> keys = new HashSet<>(SearchSourceCheck.DEFAULT_SOURCE_KEYS);
-        keys.add("aggregations");
-        keys.add("post_filter");
-        return SearchSourceCheck.of(keys, SearchSourceCheck.DEFAULT_LEAF_QUERIES, SearchSourceCheck.DEFAULT_AGGREGATIONS);
+    private static final SearchSourceCheck WITH_AGGREGATIONS = SearchSourceCheck
+        .of(
+            Set.of("query", "from", "size", "sort", "_source", "track_total_hits", "timeout", "aggregations", "post_filter"),
+            SearchSourceCheck.DEFAULT_LEAF_QUERIES,
+            SearchSourceCheck.DEFAULT_AGGREGATIONS
+        );
+
+    private static String refused(SearchSourceBuilder source) {
+        return DEFAULT.refusedPart(source).orElse("accepted");
     }
 
     private static String refusedWithAggregations(SearchSourceBuilder source) {
-        return withAggregations().refusedPart(source).orElse("accepted");
+        return WITH_AGGREGATIONS.refusedPart(source).orElse("accepted");
     }
 
-    private static String refused(SearchSourceBuilder source) {
-        return refusedPart(source).orElse("accepted");
+    private static void assertOfRefuses(String message, Executable of) {
+        assertEquals(message, assertThrows(IllegalArgumentException.class, of).getMessage());
+    }
+
+    private static String notReviewed(String kind, Class<?> type) {
+        return "The " + kind + " type [" + type.getName() + "] is not reviewed for this check; a type is added here after review.";
     }
 
     private static TermsQueryBuilder lookup() {
@@ -151,8 +159,8 @@ public class SearchSourceCheckTests {
 
     @Test
     public void testAnEmptySourceIsAccepted() {
-        assertEquals(Optional.empty(), refusedPart(null));
-        assertEquals(Optional.empty(), refusedPart(new SearchSourceBuilder()));
+        assertEquals("accepted", refused(null));
+        assertEquals("accepted", refused(new SearchSourceBuilder()));
     }
 
     @Test
@@ -394,85 +402,70 @@ public class SearchSourceCheckTests {
 
     @Test
     public void testOtherAggregationPartsAreRefusedByType() {
-        assertEquals(
-            "aggregation [top_hits]",
-            refusedWithAggregations(new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("h")))
-        );
-        assertEquals(
-            "aggregation [significant_terms]",
-            refusedWithAggregations(
+        TermsAggregationBuilder subclass = new TermsAggregationBuilder("t") {
+        };
+        Map<SearchSourceBuilder, String> refused = new LinkedHashMap<>();
+        refused.put(new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("h")), "aggregation [top_hits]");
+        refused
+            .put(
                 new SearchSourceBuilder()
                     .aggregation(
                         AggregationBuilders.terms("t").field("f").subAggregation(AggregationBuilders.significantTerms("s").field("g"))
-                    )
-            )
-        );
-        assertEquals(
-            "script in aggregation [terms]",
-            refusedWithAggregations(
-                new SearchSourceBuilder().aggregation(AggregationBuilders.terms("chosen-name").script(new Script("'x'")))
-            )
-        );
-        assertEquals(
-            "pipeline aggregation [max_bucket]",
-            refusedWithAggregations(
+                    ),
+                "aggregation [significant_terms]"
+            );
+        refused
+            .put(
+                new SearchSourceBuilder().aggregation(AggregationBuilders.terms("chosen-name").script(new Script("'x'"))),
+                "script in aggregation [terms]"
+            );
+        refused
+            .put(
                 new SearchSourceBuilder()
                     .aggregation(AggregationBuilders.terms("t").field("f"))
-                    .aggregation(PipelineAggregatorBuilders.maxBucket("chosen-name", "t>_count"))
-            )
-        );
-        assertEquals(
-            "aggregation [top_hits]",
-            refusedWithAggregations(
+                    .aggregation(PipelineAggregatorBuilders.maxBucket("chosen-name", "t>_count")),
+                "pipeline aggregation [max_bucket]"
+            );
+        refused
+            .put(
                 new SearchSourceBuilder()
                     .aggregation(AggregationBuilders.terms("t").field("f"))
-                    .aggregation(AggregationBuilders.topHits("h"))
-            )
-        );
-        TermsAggregationBuilder subclass = new TermsAggregationBuilder("t") {
-        };
-        assertEquals("aggregation [terms]", refusedWithAggregations(new SearchSourceBuilder().aggregation(subclass.field("f"))));
+                    .aggregation(AggregationBuilders.topHits("h")),
+                "aggregation [top_hits]"
+            );
+        refused.put(new SearchSourceBuilder().aggregation(subclass.field("f")), "aggregation [terms]");
+        refused.forEach((source, message) -> assertEquals(message, refusedWithAggregations(source), source.toString()));
     }
 
     @Test
     public void testSubAggregationsOfFilterAggregationsAreWalked() {
-        List<AggregationBuilder> parents = List
+        List<Supplier<AggregationBuilder>> parents = List
             .of(
-                AggregationBuilders.filter("f", QueryBuilders.matchAllQuery()),
-                AggregationBuilders.filters("fs", QueryBuilders.matchAllQuery(), QueryBuilders.termQuery("a", "1"))
+                () -> AggregationBuilders.filter("f", QueryBuilders.matchAllQuery()),
+                () -> AggregationBuilders.filters("fs", QueryBuilders.matchAllQuery(), QueryBuilders.termQuery("a", "1"))
             );
-        for (AggregationBuilder parent : parents) {
-            assertEquals(
-                "aggregation [top_hits]",
-                refusedWithAggregations(
-                    new SearchSourceBuilder().aggregation(copy(parent).subAggregation(AggregationBuilders.topHits("h")))
-                ),
-                parent.getType()
-            );
-            assertEquals(
-                "script in aggregation [terms]",
-                refusedWithAggregations(
-                    new SearchSourceBuilder()
-                        .aggregation(copy(parent).subAggregation(AggregationBuilders.terms("t").script(new Script("'x'"))))
-                ),
-                parent.getType()
-            );
-            assertEquals(
-                "pipeline aggregation [max_bucket]",
-                refusedWithAggregations(
-                    new SearchSourceBuilder()
-                        .aggregation(copy(parent).subAggregation(PipelineAggregatorBuilders.maxBucket("m", "x>_count")))
-                ),
-                parent.getType()
-            );
+        for (Supplier<AggregationBuilder> parent : parents) {
+            Map<AggregationBuilder, String> refused = new LinkedHashMap<>();
+            refused.put(parent.get().subAggregation(AggregationBuilders.topHits("h")), "aggregation [top_hits]");
+            refused
+                .put(
+                    parent.get().subAggregation(AggregationBuilders.terms("t").script(new Script("'x'"))),
+                    "script in aggregation [terms]"
+                );
+            refused
+                .put(
+                    parent.get().subAggregation(PipelineAggregatorBuilders.maxBucket("m", "x>_count")),
+                    "pipeline aggregation [max_bucket]"
+                );
+            refused
+                .forEach(
+                    (aggregation, message) -> assertEquals(
+                        message,
+                        refusedWithAggregations(new SearchSourceBuilder().aggregation(aggregation)),
+                        aggregation.getType()
+                    )
+                );
         }
-    }
-
-    private static AggregationBuilder copy(AggregationBuilder parent) {
-        if (parent instanceof FilterAggregationBuilder) {
-            return AggregationBuilders.filter("f", QueryBuilders.matchAllQuery());
-        }
-        return AggregationBuilders.filters("fs", QueryBuilders.matchAllQuery(), QueryBuilders.termQuery("a", "1"));
     }
 
     @Test
@@ -508,9 +501,12 @@ public class SearchSourceCheckTests {
     }
 
     @Test
-    public void testPercolateIsRefusedEvenWhenListed() {
-        SearchSourceCheck check = SearchSourceCheck.of(SearchSourceCheck.DEFAULT_SOURCE_KEYS, Set.of(PercolateStub.class), Set.of());
-        assertEquals(Optional.of("query [percolate]"), check.refusedPart(query(new PercolateStub())));
+    public void testWrapperTemplateAndPercolateAreRefusedInEveryCheck() {
+        assertEquals("query [percolate]", refused(query(new PercolateStub())));
+        assertEquals("query [percolate]", refused(query(QueryBuilders.boolQuery().filter(new PercolateStub()))));
+        for (Class<? extends QueryBuilder> type : List.of(WrapperQueryBuilder.class, TemplateQueryBuilder.class, PercolateStub.class)) {
+            assertOfRefuses(notReviewed("query", type), () -> SearchSourceCheck.of(Set.of(), Set.of(type), Set.of()));
+        }
     }
 
     @Test
@@ -529,25 +525,25 @@ public class SearchSourceCheckTests {
                 "include_named_queries_score",
                 "verbose_pipeline"
             )) {
-            IllegalArgumentException e = assertThrows(
-                IllegalArgumentException.class,
+            assertOfRefuses(
+                "The source key [" + key + "] cannot be accepted, because the check does not read it.",
                 () -> SearchSourceCheck.of(Set.of(key), Set.of(), Set.of())
             );
-            assertEquals("The source key [" + key + "] cannot be accepted, because the check does not read it.", e.getMessage());
         }
-        IllegalArgumentException aggs = assertThrows(
-            IllegalArgumentException.class,
+        assertOfRefuses(
+            "The source writes [aggs] as [aggregations]; accept [aggregations] instead.",
             () -> SearchSourceCheck.of(Set.of("aggs"), Set.of(), Set.of())
         );
-        assertEquals("The source writes [aggs] as [aggregations]; accept [aggregations] instead.", aggs.getMessage());
         Set<String> all = new HashSet<>(SearchSourceCheck.WALKED_KEYS);
         all.addAll(SearchSourceCheck.INERT_KEYS);
         assertDoesNotThrow(() -> SearchSourceCheck.of(all, Set.of(), Set.of()));
     }
 
     @Test
-    public void testOfRefusesQueryTypesThatHoldInnerQueries() {
-        List<Class<? extends QueryBuilder>> holders = List
+    public void testOfRefusesQueryTypesThatAreNotReviewed() {
+        TermQueryBuilder pluginType = new TermQueryBuilder("f", "v") {
+        };
+        List<Class<? extends QueryBuilder>> types = List
             .of(
                 NestedQueryBuilder.class,
                 FunctionScoreQueryBuilder.class,
@@ -559,55 +555,43 @@ public class SearchSourceCheckTests {
                 SpanContainingQueryBuilder.class,
                 SpanWithinQueryBuilder.class,
                 FieldMaskingSpanQueryBuilder.class,
-                SpanMultiTermQueryBuilder.class
+                SpanMultiTermQueryBuilder.class,
+                pluginType.getClass()
             );
-        for (Class<? extends QueryBuilder> type : holders) {
-            IllegalArgumentException e = assertThrows(
-                IllegalArgumentException.class,
-                () -> SearchSourceCheck.of(Set.of(), Set.of(type), Set.of())
-            );
-            assertEquals("The query type [" + type.getName() + "] holds inner queries, so it cannot be a leaf.", e.getMessage());
+        for (Class<? extends QueryBuilder> type : types) {
+            assertOfRefuses(notReviewed("query", type), () -> SearchSourceCheck.of(Set.of(), Set.of(type), Set.of()));
         }
-        for (Class<? extends QueryBuilder> type : List.of(WrapperQueryBuilder.class, TemplateQueryBuilder.class)) {
-            IllegalArgumentException e = assertThrows(
-                IllegalArgumentException.class,
-                () -> SearchSourceCheck.of(Set.of(), Set.of(type), Set.of())
+        Set<Class<? extends QueryBuilder>> reviewed = new HashSet<>(SearchSourceCheck.DEFAULT_LEAF_QUERIES);
+        reviewed
+            .addAll(
+                List
+                    .of(
+                        BoolQueryBuilder.class,
+                        ConstantScoreQueryBuilder.class,
+                        DisMaxQueryBuilder.class,
+                        BoostingQueryBuilder.class,
+                        MoreLikeThisQueryBuilder.class,
+                        GeoShapeQueryBuilder.class
+                    )
             );
-            assertEquals("The query type [" + type.getName() + "] is refused in every check.", e.getMessage());
-        }
-        assertDoesNotThrow(
-            () -> SearchSourceCheck
-                .of(
-                    Set.of(),
-                    Set
-                        .of(
-                            BoolQueryBuilder.class,
-                            ConstantScoreQueryBuilder.class,
-                            DisMaxQueryBuilder.class,
-                            BoostingQueryBuilder.class,
-                            MoreLikeThisQueryBuilder.class,
-                            GeoShapeQueryBuilder.class
-                        ),
-                    Set.of()
-                )
-        );
+        assertDoesNotThrow(() -> SearchSourceCheck.of(Set.of(), reviewed, Set.of()));
     }
 
     @Test
-    public void testOfRefusesAggregationTypesWithPartsThatTheCheckDoesNotRead() {
+    public void testOfRefusesAggregationTypesThatAreNotReviewed() {
+        TermsAggregationBuilder pluginType = new TermsAggregationBuilder("t") {
+        };
         for (Class<? extends AggregationBuilder> type : List
             .of(
                 TopHitsAggregationBuilder.class,
                 AdjacencyMatrixAggregationBuilder.class,
                 ScriptedMetricAggregationBuilder.class,
-                SignificantTermsAggregationBuilder.class
+                SignificantTermsAggregationBuilder.class,
+                pluginType.getClass()
             )) {
-            IllegalArgumentException e = assertThrows(
-                IllegalArgumentException.class,
-                () -> SearchSourceCheck.of(Set.of(), Set.of(), Set.of(type))
-            );
-            assertEquals("The aggregation type [" + type.getName() + "] holds parts that the check does not read.", e.getMessage());
+            assertOfRefuses(notReviewed("aggregation", type), () -> SearchSourceCheck.of(Set.of(), Set.of(), Set.of(type)));
         }
+        assertDoesNotThrow(() -> SearchSourceCheck.of(Set.of(), Set.of(), SearchSourceCheck.DEFAULT_AGGREGATIONS));
     }
 
     @Test
@@ -676,13 +660,16 @@ public class SearchSourceCheckTests {
     }
 
     @Test
+    public void testTheFirstRefusedKeyIsNamedInSourceOrder() {
+        // The source writes version before explain, while explain sorts first.
+        assertEquals("source field [version]", refused(new SearchSourceBuilder().explain(true).version(true)));
+    }
+
+    @Test
     public void testEnsureAcceptedThrowsWithThePartAndTheAcceptedFields() {
-        assertDoesNotThrow(() -> SearchSourceCheck.defaults().ensureAccepted(null));
-        assertDoesNotThrow(() -> SearchSourceCheck.defaults().ensureAccepted(query(QueryBuilders.matchAllQuery())));
-        IllegalArgumentException e = assertThrows(
-            IllegalArgumentException.class,
-            () -> SearchSourceCheck.defaults().ensureAccepted(query(lookup()))
-        );
+        assertDoesNotThrow(() -> DEFAULT.ensureAccepted(null));
+        assertDoesNotThrow(() -> DEFAULT.ensureAccepted(query(QueryBuilders.matchAllQuery())));
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DEFAULT.ensureAccepted(query(lookup())));
         assertEquals(
             "The search source part [terms query with a lookup] is not accepted. "
                 + "Accepted source fields: _source, from, query, size, sort, timeout, track_total_hits",
@@ -693,11 +680,6 @@ public class SearchSourceCheckTests {
     @Test
     public void testASourceThatCannotBeReadBackIsRefused() {
         assertEquals("a source that cannot be read back", refused(new SearchSourceBuilder().ext(List.of(new TestExt(true)))));
-    }
-
-    @Test
-    public void testTheAcceptedKeysAreListedInOrder() {
-        assertEquals("_source, from, query, size, sort, timeout, track_total_hits", SearchSourceCheck.defaults().acceptedKeysText());
     }
 
     /**
