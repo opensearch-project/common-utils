@@ -28,12 +28,9 @@ import org.opensearch.transport.client.FilterClient;
  * permissions it declares.
  * <p>
  * Use it only for operations on the plugin's own system indices. Run a request made for a user with the
- * node client in the caller's context, so the caller's index permissions, document and field level
- * security and field masking apply. With system index protection off, the plugin subject is let through
- * like a stashed context, so a search source that a user supplies must pass {@link SearchSourceCheck}
- * before it runs on this client.
- * The check covers the source only: the plugin sets the indices, and must not pass a request-level
- * search pipeline ({@code ?search_pipeline=}), routing or preference from the user.
+ * node client in the caller's context. With system index protection off, the plugin subject is let
+ * through like a stashed context, so a search source that a user supplies must pass
+ * {@link SearchSourceCheck} first.
  * <p>
  * The subject may run any index action on the plugin's own registered system indices. Every other
  * permission must be declared in a {@code plugin-additional-permissions.yml} resource that the
