@@ -46,7 +46,7 @@ import org.opensearch.commons.ConfigConstants;
 import org.opensearch.core.common.Strings;
 
 /**
- * Provides builder to create low-level and high-level REST client to make calls to OpenSearch.
+ * Builds a configured OpenSearch {@link RestClient}.
  *
  * Sample usage:
  *      SecureRestClientBuilder builder = new SecureRestClientBuilder(settings).build()
@@ -161,10 +161,13 @@ public class SecureRestClientBuilder {
     }
 
     /**
-     * Creates a high-level Rest client.
-     * @return
-     * @throws IOException
+     * Creates a REST High Level Client.
+     *
+     * @deprecated Use {@link #build()} for low-level REST requests. For typed requests,
+     *             use the returned {@link RestClient} with {@code RestClientTransport}
+     *             and {@code OpenSearchClient} from {@code opensearch-java}.
      */
+    @Deprecated
     public RestHighLevelClient buildHighlevelClient() throws IOException {
         return new RestHighLevelClient(createRestClientBuilder());
     }
