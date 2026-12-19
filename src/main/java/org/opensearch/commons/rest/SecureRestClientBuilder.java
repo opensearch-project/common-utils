@@ -40,7 +40,6 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchException;
 import org.opensearch.client.RestClient;
 import org.opensearch.client.RestClientBuilder;
-import org.opensearch.client.RestHighLevelClient;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.commons.ConfigConstants;
 import org.opensearch.core.common.Strings;
@@ -158,18 +157,6 @@ public class SecureRestClientBuilder {
      */
     public RestClient build() throws IOException {
         return createRestClientBuilder().build();
-    }
-
-    /**
-     * Creates a REST High Level Client.
-     *
-     * @deprecated Use {@link #build()} for low-level REST requests. For typed requests,
-     *             use the returned {@link RestClient} with {@code RestClientTransport}
-     *             and {@code OpenSearchClient} from {@code opensearch-java}.
-     */
-    @Deprecated
-    public RestHighLevelClient buildHighlevelClient() throws IOException {
-        return new RestHighLevelClient(createRestClientBuilder());
     }
 
     public SecureRestClientBuilder setConnectTimeout(int timeout) {
