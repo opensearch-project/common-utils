@@ -23,8 +23,14 @@ import org.opensearch.transport.client.FilterClient;
  * Runs transport actions as the consuming plugin's system subject rather than as the authenticated
  * user, so the plugin can reach the system indices it registered. Use it instead of
  * {@code ThreadContext.stashContext()}: a stashed context carries no user, and the security plugin
- * lets a local request with no user through without evaluating privileges, whereas the plugin
- * subject is authorized only for the plugin's own system indices and the permissions it declares.
+ * lets a local request with no user through without evaluating privileges, whereas, with system index
+ * protection on, the plugin subject is authorized only for the plugin's own system indices and the
+ * permissions it declares.
+ * <p>
+ * Use it only for operations on the plugin's own system indices. Run a request made for a user with the
+ * node client in the caller's context. With system index protection off, the plugin subject is let
+ * through like a stashed context, so a search source that a user supplies must pass
+ * {@link SearchSourceCheck} first.
  * <p>
  * The subject may run any index action on the plugin's own registered system indices. Every other
  * permission must be declared in a {@code plugin-additional-permissions.yml} resource that the
